@@ -7,6 +7,10 @@ data/raw/*.db-wal
 .venv/
 venv/
 
+.python-version
+pyproject.toml
+uv.lock
+
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -21,6 +25,7 @@ dist/
 .tox/
 .nox/
 tests/
+/src/saver_search/
 
 .coverage
 .coverage.*
