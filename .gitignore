@@ -26,6 +26,7 @@ dist/
 .nox/
 tests/
 /src/saver_search/
+/src/search_keyword.py
 
 .coverage
 .coverage.*
