@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS document_chunks (
         REFERENCES documents (id) ON DELETE CASCADE,
     chunk_index INTEGER NOT NULL,
     content TEXT NOT NULL,
+    heading TEXT,
+    section_path TEXT,
+    body TEXT,
     content_hash TEXT NOT NULL,
     embedding vector(1024),
     embedding_model TEXT,
@@ -48,6 +51,12 @@ CREATE TABLE IF NOT EXISTS document_chunks (
         UNIQUE (document_id, chunk_index),
     CONSTRAINT document_chunks_index_check CHECK (chunk_index >= 0),
     CONSTRAINT document_chunks_content_check CHECK (btrim(content) <> ''),
+    CONSTRAINT document_chunks_heading_check
+        CHECK (heading IS NULL OR btrim(heading) <> ''),
+    CONSTRAINT document_chunks_section_path_check
+        CHECK (section_path IS NULL OR btrim(section_path) <> ''),
+    CONSTRAINT document_chunks_body_check
+        CHECK (body IS NULL OR btrim(body) <> ''),
     CONSTRAINT document_chunks_content_hash_check
         CHECK (content_hash ~ '^[0-9a-f]{64}$'),
     CONSTRAINT document_chunks_embedding_model_check
@@ -78,6 +87,14 @@ CREATE INDEX IF NOT EXISTS document_topics_name_idx
 CREATE INDEX IF NOT EXISTS document_chunks_embedding_model_idx
     ON document_chunks (embedding_model)
     WHERE embedding_model IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS document_chunks_section_path_idx
+    ON document_chunks (section_path)
+    WHERE section_path IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS document_chunks_text_pgroonga_idx
+    ON document_chunks
+    USING pgroonga (content, section_path, heading, body);
 
 CREATE INDEX IF NOT EXISTS document_chunks_embedding_hnsw_idx
     ON document_chunks
