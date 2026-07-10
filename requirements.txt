@@ -2,3 +2,4 @@ uvicorn
 fastapi
 asyncpg
 loguru
+sentence-transformers

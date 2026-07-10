@@ -6,6 +6,10 @@ data/raw/*.db-wal
 .env.*
 .venv/
 venv/
+.cache/
+models/
+model_cache/
+hf_cache/
 
 .python-version
 pyproject.toml
