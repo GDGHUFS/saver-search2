@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     heading TEXT,
     section_path TEXT,
     body TEXT,
+    search_text_compact TEXT NOT NULL,
     content_hash TEXT NOT NULL,
     embedding vector(1024),
     embedding_model TEXT,
@@ -57,6 +58,8 @@ CREATE TABLE IF NOT EXISTS document_chunks (
         CHECK (section_path IS NULL OR btrim(section_path) <> ''),
     CONSTRAINT document_chunks_body_check
         CHECK (body IS NULL OR btrim(body) <> ''),
+    CONSTRAINT document_chunks_search_text_compact_check
+        CHECK (btrim(search_text_compact) <> ''),
     CONSTRAINT document_chunks_content_hash_check
         CHECK (content_hash ~ '^[0-9a-f]{64}$'),
     CONSTRAINT document_chunks_embedding_model_check
@@ -95,6 +98,10 @@ CREATE INDEX IF NOT EXISTS document_chunks_section_path_idx
 CREATE INDEX IF NOT EXISTS document_chunks_text_pgroonga_idx
     ON document_chunks
     USING pgroonga (content, section_path, heading, body);
+
+CREATE INDEX IF NOT EXISTS document_chunks_compact_pgroonga_idx
+    ON document_chunks
+    USING pgroonga (search_text_compact);
 
 CREATE INDEX IF NOT EXISTS document_chunks_embedding_hnsw_idx
     ON document_chunks

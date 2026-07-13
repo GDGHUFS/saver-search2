@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 
 import asyncpg
@@ -49,6 +50,7 @@ class DesiredChunk:
     heading: str | None
     section_path: str
     body: str
+    search_text_compact: str
     content_hash: str
 
 
@@ -122,6 +124,11 @@ def normalize_content(value: str) -> str:
         compact_lines.pop()
 
     return "\n".join(compact_lines).strip()
+
+
+def compact_search_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value)
+    return "".join(normalized.split())
 
 
 def strip_yaml_front_matter(content: str) -> str:
@@ -350,6 +357,7 @@ def make_desired_chunks(
                     heading=section.heading,
                     section_path=section.section_path,
                     body=body_chunk,
+                    search_text_compact=compact_search_text(content),
                     content_hash=calculate_content_hash(content),
                 )
             )
@@ -370,6 +378,25 @@ async def ensure_chunk_schema(connection: asyncpg.Connection) -> None:
         "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS body TEXT"
     )
     await connection.execute(
+        "ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS search_text_compact TEXT"
+    )
+    rows = await connection.fetch(
+        "SELECT id, content, search_text_compact FROM document_chunks ORDER BY id"
+    )
+    compact_updates: list[tuple[str, int]] = []
+    for row in rows:
+        compact_text = compact_search_text(str(row["content"]))
+        if row["search_text_compact"] != compact_text:
+            compact_updates.append((compact_text, int(row["id"])))
+    if compact_updates:
+        await connection.executemany(
+            "UPDATE document_chunks SET search_text_compact = $1 WHERE id = $2",
+            compact_updates,
+        )
+    await connection.execute(
+        "ALTER TABLE document_chunks ALTER COLUMN search_text_compact SET NOT NULL"
+    )
+    await connection.execute(
         """
         CREATE INDEX IF NOT EXISTS document_chunks_section_path_idx
         ON document_chunks (section_path)
@@ -381,6 +408,13 @@ async def ensure_chunk_schema(connection: asyncpg.Connection) -> None:
         CREATE INDEX IF NOT EXISTS document_chunks_text_pgroonga_idx
         ON document_chunks
         USING pgroonga (content, section_path, heading, body)
+        """
+    )
+    await connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS document_chunks_compact_pgroonga_idx
+        ON document_chunks
+        USING pgroonga (search_text_compact)
         """
     )
 
@@ -469,9 +503,10 @@ async def apply_document_plan(
             heading,
             section_path,
             body,
+            search_text_compact,
             content_hash
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         """,
         [
             (
@@ -481,6 +516,7 @@ async def apply_document_plan(
                 chunk.heading,
                 chunk.section_path,
                 chunk.body,
+                chunk.search_text_compact,
                 chunk.content_hash,
             )
             for chunk in document_plan.desired_chunks
