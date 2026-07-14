@@ -10,8 +10,8 @@ services:
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+      - postgres_data:/var/lib/postgresql/data:Z
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro,z
     healthcheck:
       test:
         [
@@ -25,5 +25,94 @@ services:
     shm_size: 256mb
     restart: unless-stopped
 
+  import-sqlite:
+    build:
+      context: .
+      dockerfile: docker/app/Dockerfile
+    image: saver-search2-app:local
+    command: ["python", "src/import_sqlite.py"]
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-saver_search}
+      PGUSER: ${POSTGRES_USER:-saver}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-saver_local_password}
+      SQLITE_PATH: /app/data/raw/검색엔진데이터.db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - "${SQLITE_SOURCE_PATH:-./data/raw/검색엔진데이터.db}:/app/data/raw/검색엔진데이터.db:ro,z"
+    restart: "no"
+
+  chunk-documents:
+    image: saver-search2-app:local
+    command: ["python", "src/chunk_documents.py"]
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-saver_search}
+      PGUSER: ${POSTGRES_USER:-saver}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-saver_local_password}
+    depends_on:
+      import-sqlite:
+        condition: service_completed_successfully
+    restart: "no"
+
+  embed-chunks:
+    image: saver-search2-app:local
+    command: ["python", "src/embed_chunks.py", "--device", "cpu"]
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-saver_search}
+      PGUSER: ${POSTGRES_USER:-saver}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-saver_local_password}
+      EMBEDDING_DEVICE: cpu
+      SENTENCE_TRANSFORMERS_HOME: /home/app/.cache/huggingface
+      HF_TOKEN: ${HF_TOKEN:-}
+    depends_on:
+      chunk-documents:
+        condition: service_completed_successfully
+    volumes:
+      - huggingface_cache:/home/app/.cache/huggingface
+    restart: "no"
+
+  api:
+    image: saver-search2-app:local
+    command: ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-saver_search}
+      PGUSER: ${POSTGRES_USER:-saver}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-saver_local_password}
+      EMBEDDING_DEVICE: cpu
+      SENTENCE_TRANSFORMERS_HOME: /home/app/.cache/huggingface
+      HF_TOKEN: ${HF_TOKEN:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      embed-chunks:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${API_PORT:-18000}:8000"
+    volumes:
+      - huggingface_cache:/home/app/.cache/huggingface
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
+  huggingface_cache:

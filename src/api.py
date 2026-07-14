@@ -12,6 +12,14 @@ import asyncpg
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 
+from src.api_schemas import (
+    CompareSearchResponse,
+    DenseSearchResponse,
+    HealthResponse,
+    HybridSearchResponse,
+    KeywordSearchResponse,
+    SearchStatusResponse,
+)
 from src.embed_chunks import (
     DEFAULT_EXPECTED_DIM,
     DEFAULT_MODEL_NAME,
@@ -26,6 +34,81 @@ DEFAULT_LIMIT = 10
 DEFAULT_CANDIDATE_MULTIPLIER = 5
 DEFAULT_HYBRID_CANDIDATE_LIMIT = 50
 DEFAULT_RRF_K = 60
+
+
+API_DESCRIPTION = """
+Saver Search API는 블로그와 학보 문서를 Markdown section 단위로 검색합니다.
+
+## 검색 방식
+
+- **키워드 검색**은 PGroonga 전문 검색과 제목·본문·section별 가중치를 사용합니다.
+- **의미 검색**은 Qwen embedding과 pgvector cosine 거리를 사용합니다.
+- **하이브리드 검색**은 두 후보 순위를 Reciprocal Rank Fusion(RRF)으로 결합합니다.
+- **비교 검색**은 같은 조건의 키워드·의미 검색 결과와 교집합을 나란히 보여줍니다.
+
+검색 전 `import_sqlite.py`, `chunk_documents.py`, `embed_chunks.py` 순서로 데이터가
+준비되어야 합니다. 모든 검색 API는 읽기 전용이며, 결과의 `elapsed_ms`는 로컬
+관찰용 처리시간입니다.
+"""
+
+
+OPENAPI_TAGS = [
+    {
+        "name": "system",
+        "description": "프로세스 준비 상태와 기본 연결 상태를 확인합니다.",
+    },
+    {
+        "name": "search",
+        "description": (
+            "검색 데이터 적재 상태를 확인하고 PGroonga, pgvector, RRF 검색을 실행합니다."
+        ),
+    },
+]
+
+
+SEARCH_VALIDATION_RESPONSES = {
+    422: {
+        "description": (
+            "쿼리 파라미터의 범위·형식이 잘못되었거나 정규화한 검색어가 비어 있습니다."
+        ),
+        "content": {
+            "application/json": {
+                "examples": {
+                    "empty_query": {
+                        "summary": "공백으로만 구성된 검색어",
+                        "value": {"detail": "q는 비어 있을 수 없습니다."},
+                    },
+                }
+            }
+        },
+    }
+}
+
+
+HYBRID_VALIDATION_RESPONSES = {
+    422: {
+        "description": (
+            "쿼리 파라미터가 잘못되었거나, 검색어가 비어 있거나, 후보 수가 결과 수보다 "
+            "작습니다."
+        ),
+        "content": {
+            "application/json": {
+                "examples": {
+                    "empty_query": {
+                        "summary": "공백으로만 구성된 검색어",
+                        "value": {"detail": "q는 비어 있을 수 없습니다."},
+                    },
+                    "invalid_candidate_limit": {
+                        "summary": "하이브리드 후보 수 오류",
+                        "value": {
+                            "detail": "candidate_limit은 limit보다 크거나 같아야 합니다."
+                        },
+                    },
+                }
+            }
+        },
+    }
+}
 
 
 SourceType = Literal["blog", "hufspress"]
@@ -665,9 +748,11 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(
-    title="Saver Search API",
-    version="0.1.0",
-    description="PGroonga keyword search와 pgvector dense search를 테스트하는 로컬 API입니다.",
+    title="Saver 문서 검색 API",
+    summary="PGroonga와 pgvector를 결합한 한국어 문서 검색 API",
+    version="0.2.0",
+    description=API_DESCRIPTION,
+    openapi_tags=OPENAPI_TAGS,
     lifespan=lifespan,
 )
 
@@ -706,12 +791,35 @@ async def root() -> RedirectResponse:
     return RedirectResponse(url="/docs")
 
 
-@app.get("/health", tags=["system"])
+@app.get(
+    "/health",
+    tags=["system"],
+    response_model=HealthResponse,
+    summary="API 준비 상태 확인",
+    description=(
+        "애플리케이션 lifespan이 완료되어 DB pool과 embedding 모델을 사용할 수 있으면 "
+        "`ok`를 반환합니다. 컨테이너 healthcheck가 이 엔드포인트를 사용합니다."
+    ),
+    response_description="API가 요청을 처리할 수 있는 상태",
+    operation_id="get_health",
+)
 async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/search/status", tags=["search"])
+@app.get(
+    "/search/status",
+    tags=["search"],
+    response_model=SearchStatusResponse,
+    summary="검색 데이터와 모델 상태 조회",
+    description=(
+        "문서·토픽·chunk·embedding 적재 건수와 현재 API가 질의 embedding에 사용하는 "
+        "모델 설정을 반환합니다. `embedded_chunks`가 `document_chunks`보다 작으면 의미 "
+        "검색에서 일부 chunk가 제외될 수 있습니다."
+    ),
+    response_description="DB 적재 건수와 embedding 모델 설정",
+    operation_id="get_search_status",
+)
 async def search_status(request: Request) -> dict[str, Any]:
     status = await fetch_status(request.app.state.pool)
     return {
@@ -724,17 +832,67 @@ async def search_status(request: Request) -> dict[str, Any]:
     }
 
 
-@app.get("/search/keyword", tags=["search"])
+@app.get(
+    "/search/keyword",
+    tags=["search"],
+    response_model=KeywordSearchResponse,
+    summary="PGroonga 키워드 검색",
+    description=(
+        "검색어를 NFKC 및 공백 정규화한 뒤 제목, section 경로, 본문과 공백 제거 "
+        "텍스트를 PGroonga로 검색합니다. `keyword_score`는 필드별 가중치와 "
+        "`pgroonga_score`를 합한 정렬 점수입니다."
+    ),
+    response_description="가중치가 높은 순서로 정렬한 키워드 검색 결과",
+    responses=SEARCH_VALIDATION_RESPONSES,
+    operation_id="search_keyword",
+)
 async def keyword_search(
     request: Request,
-    q: str = Query(..., min_length=1, description="검색어"),
-    source_type: SourceType | None = Query(None),
-    category: str | None = Query(None),
-    topic: str | None = Query(None),
-    limit: int = Query(DEFAULT_LIMIT, ge=1, le=100),
-    excerpt_chars: int = Query(DEFAULT_EXCERPT_CHARS, ge=80, le=2000),
-    dedupe_documents: bool = Query(False),
-    candidate_multiplier: int = Query(DEFAULT_CANDIDATE_MULTIPLIER, ge=1, le=50),
+    q: str = Query(
+        ...,
+        min_length=1,
+        description="검색할 한국어 문장 또는 키워드. 공백만 입력할 수 없습니다.",
+        examples=["인공지능 교육"],
+    ),
+    source_type: SourceType | None = Query(
+        None,
+        description="원본 종류 필터: `blog` 또는 `hufspress`",
+        examples=["blog"],
+    ),
+    category: str | None = Query(
+        None,
+        description="문서 카테고리 완전 일치 필터",
+        examples=["기술"],
+    ),
+    topic: str | None = Query(
+        None,
+        description="문서 토픽 이름 완전 일치 필터",
+        examples=["AI"],
+    ),
+    limit: int = Query(
+        DEFAULT_LIMIT,
+        ge=1,
+        le=100,
+        description="반환할 최대 결과 수",
+    ),
+    excerpt_chars: int = Query(
+        DEFAULT_EXCERPT_CHARS,
+        ge=80,
+        le=2000,
+        description="각 결과에 포함할 chunk 본문 최대 글자 수",
+    ),
+    dedupe_documents: bool = Query(
+        False,
+        description="참이면 같은 문서에서 점수가 가장 높은 chunk 하나만 반환",
+    ),
+    candidate_multiplier: int = Query(
+        DEFAULT_CANDIDATE_MULTIPLIER,
+        ge=1,
+        le=50,
+        description=(
+            "문서 중복 제거 전에 가져올 후보 배수. `dedupe_documents=true`일 때만 사용"
+        ),
+    ),
 ) -> dict[str, Any]:
     filters = make_filters(
         q=q,
@@ -769,18 +927,74 @@ async def keyword_search(
     }
 
 
-@app.get("/search/dense", tags=["search"])
+@app.get(
+    "/search/dense",
+    tags=["search"],
+    response_model=DenseSearchResponse,
+    summary="pgvector 의미 검색",
+    description=(
+        "검색어를 현재 Qwen 모델로 embedding한 뒤 pgvector cosine 거리로 유사한 "
+        "chunk를 찾습니다. 기본적으로 API와 동일한 모델로 생성된 문서 embedding만 "
+        "검색합니다. `similarity`는 `1 - cosine_distance`입니다."
+    ),
+    response_description="cosine 거리가 가까운 순서로 정렬한 의미 검색 결과",
+    responses=SEARCH_VALIDATION_RESPONSES,
+    operation_id="search_dense",
+)
 async def dense_search(
     request: Request,
-    q: str = Query(..., min_length=1, description="검색어"),
-    source_type: SourceType | None = Query(None),
-    category: str | None = Query(None),
-    topic: str | None = Query(None),
-    limit: int = Query(DEFAULT_LIMIT, ge=1, le=100),
-    excerpt_chars: int = Query(DEFAULT_EXCERPT_CHARS, ge=80, le=2000),
-    dedupe_documents: bool = Query(False),
-    candidate_multiplier: int = Query(DEFAULT_CANDIDATE_MULTIPLIER, ge=1, le=50),
-    allow_any_model: bool = Query(False),
+    q: str = Query(
+        ...,
+        min_length=1,
+        description="의미가 유사한 문서를 찾을 한국어 문장",
+        examples=["학생이 인공지능을 학습에 활용하는 방법"],
+    ),
+    source_type: SourceType | None = Query(
+        None,
+        description="원본 종류 필터: `blog` 또는 `hufspress`",
+        examples=["hufspress"],
+    ),
+    category: str | None = Query(
+        None,
+        description="문서 카테고리 완전 일치 필터",
+        examples=["교육"],
+    ),
+    topic: str | None = Query(
+        None,
+        description="문서 토픽 이름 완전 일치 필터",
+        examples=["AI"],
+    ),
+    limit: int = Query(
+        DEFAULT_LIMIT,
+        ge=1,
+        le=100,
+        description="반환할 최대 결과 수",
+    ),
+    excerpt_chars: int = Query(
+        DEFAULT_EXCERPT_CHARS,
+        ge=80,
+        le=2000,
+        description="각 결과에 포함할 chunk 본문 최대 글자 수",
+    ),
+    dedupe_documents: bool = Query(
+        False,
+        description="참이면 같은 문서에서 가장 유사한 chunk 하나만 반환",
+    ),
+    candidate_multiplier: int = Query(
+        DEFAULT_CANDIDATE_MULTIPLIER,
+        ge=1,
+        le=50,
+        description=(
+            "문서 중복 제거 전에 가져올 후보 배수. `dedupe_documents=true`일 때만 사용"
+        ),
+    ),
+    allow_any_model: bool = Query(
+        False,
+        description=(
+            "참이면 `embedding_model`이 현재 질의 모델과 다른 chunk도 검색. 서로 다른 "
+            "embedding 공간의 점수는 비교 의미가 없을 수 있으므로 진단 용도로만 권장"
+        ),
+    ),
 ) -> dict[str, Any]:
     filters = make_filters(
         q=q,
@@ -838,18 +1052,73 @@ async def dense_search(
     }
 
 
-@app.get("/search/hybrid", tags=["search"])
+@app.get(
+    "/search/hybrid",
+    tags=["search"],
+    response_model=HybridSearchResponse,
+    summary="RRF 하이브리드 검색",
+    description=(
+        "키워드 검색과 의미 검색에서 문서별 후보를 수집하고 Reciprocal Rank "
+        "Fusion(RRF)으로 순위를 결합합니다. 각 방식의 기여도는 "
+        "`1 / (rrf_k + rank)`이며 원시 점수의 척도가 달라도 안정적으로 합칠 수 "
+        "있습니다. 결과의 `evidence`에서 방식별 대표 chunk와 순위를 확인할 수 있습니다."
+    ),
+    response_description="문서 단위로 융합하고 RRF 점수순으로 정렬한 결과",
+    responses=HYBRID_VALIDATION_RESPONSES,
+    operation_id="search_hybrid",
+)
 async def hybrid_search(
     request: Request,
-    q: str = Query(..., min_length=1, description="검색어"),
-    source_type: SourceType | None = Query(None),
-    category: str | None = Query(None),
-    topic: str | None = Query(None),
-    limit: int = Query(DEFAULT_LIMIT, ge=1, le=100),
-    candidate_limit: int = Query(DEFAULT_HYBRID_CANDIDATE_LIMIT, ge=1, le=200),
-    rrf_k: int = Query(DEFAULT_RRF_K, ge=1, le=1000),
-    excerpt_chars: int = Query(DEFAULT_EXCERPT_CHARS, ge=80, le=2000),
-    candidate_multiplier: int = Query(DEFAULT_CANDIDATE_MULTIPLIER, ge=1, le=50),
+    q: str = Query(
+        ...,
+        min_length=1,
+        description="키워드와 의미를 함께 반영할 검색어",
+        examples=["대학생의 생성형 AI 활용"],
+    ),
+    source_type: SourceType | None = Query(
+        None,
+        description="원본 종류 필터: `blog` 또는 `hufspress`",
+    ),
+    category: str | None = Query(
+        None,
+        description="문서 카테고리 완전 일치 필터",
+    ),
+    topic: str | None = Query(
+        None,
+        description="문서 토픽 이름 완전 일치 필터",
+    ),
+    limit: int = Query(
+        DEFAULT_LIMIT,
+        ge=1,
+        le=100,
+        description="융합 후 반환할 최대 문서 수",
+    ),
+    candidate_limit: int = Query(
+        DEFAULT_HYBRID_CANDIDATE_LIMIT,
+        ge=1,
+        le=200,
+        description="키워드와 의미 검색에서 각각 수집할 최대 후보 문서 수. `limit` 이상",
+    ),
+    rrf_k: int = Query(
+        DEFAULT_RRF_K,
+        ge=1,
+        le=1000,
+        description=(
+            "RRF 순위 완화 상수. 값이 크면 상위 순위 간 기여도 차이가 완만해짐"
+        ),
+    ),
+    excerpt_chars: int = Query(
+        DEFAULT_EXCERPT_CHARS,
+        ge=80,
+        le=2000,
+        description="각 근거 chunk에 포함할 본문 최대 글자 수",
+    ),
+    candidate_multiplier: int = Query(
+        DEFAULT_CANDIDATE_MULTIPLIER,
+        ge=1,
+        le=50,
+        description="방식별 문서 중복 제거 전에 확보할 chunk 후보 배수",
+    ),
 ) -> dict[str, Any]:
     if candidate_limit < limit:
         raise HTTPException(
@@ -950,17 +1219,65 @@ async def hybrid_search(
     }
 
 
-@app.get("/search/compare", tags=["search"])
+@app.get(
+    "/search/compare",
+    tags=["search"],
+    response_model=CompareSearchResponse,
+    summary="키워드·의미 검색 비교",
+    description=(
+        "같은 검색어와 필터로 키워드 검색과 의미 검색을 각각 실행해 결과를 나란히 "
+        "반환합니다. `overlap`은 두 방식에 공통으로 나타난 원본 문서를 보여주며, 검색 "
+        "품질을 관찰하거나 RRF 후보 구성을 조정할 때 사용할 수 있습니다. 순위를 "
+        "융합하지 않는 진단용 엔드포인트입니다."
+    ),
+    response_description="검색 방식별 결과·처리시간과 문서 교집합",
+    responses=SEARCH_VALIDATION_RESPONSES,
+    operation_id="compare_search_methods",
+)
 async def compare_search(
     request: Request,
-    q: str = Query(..., min_length=1, description="검색어"),
-    source_type: SourceType | None = Query(None),
-    category: str | None = Query(None),
-    topic: str | None = Query(None),
-    limit: int = Query(5, ge=1, le=50),
-    excerpt_chars: int = Query(DEFAULT_EXCERPT_CHARS, ge=80, le=2000),
-    dedupe_documents: bool = Query(True),
-    candidate_multiplier: int = Query(DEFAULT_CANDIDATE_MULTIPLIER, ge=1, le=50),
+    q: str = Query(
+        ...,
+        min_length=1,
+        description="두 검색 방식에 동일하게 적용할 검색어",
+        examples=["인공지능이 바꾸는 대학 교육"],
+    ),
+    source_type: SourceType | None = Query(
+        None,
+        description="원본 종류 필터: `blog` 또는 `hufspress`",
+    ),
+    category: str | None = Query(
+        None,
+        description="문서 카테고리 완전 일치 필터",
+    ),
+    topic: str | None = Query(
+        None,
+        description="문서 토픽 이름 완전 일치 필터",
+    ),
+    limit: int = Query(
+        5,
+        ge=1,
+        le=50,
+        description="각 검색 방식에서 반환할 최대 결과 수",
+    ),
+    excerpt_chars: int = Query(
+        DEFAULT_EXCERPT_CHARS,
+        ge=80,
+        le=2000,
+        description="각 결과에 포함할 chunk 본문 최대 글자 수",
+    ),
+    dedupe_documents: bool = Query(
+        True,
+        description="참이면 검색 방식별로 문서당 대표 chunk 하나만 반환",
+    ),
+    candidate_multiplier: int = Query(
+        DEFAULT_CANDIDATE_MULTIPLIER,
+        ge=1,
+        le=50,
+        description=(
+            "문서 중복 제거 전에 가져올 후보 배수. `dedupe_documents=true`일 때만 사용"
+        ),
+    ),
 ) -> dict[str, Any]:
     filters = make_filters(
         q=q,
