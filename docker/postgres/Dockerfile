@@ -1,6 +1,7 @@
 FROM groonga/pgroonga:4.0.6-debian-17
 
-RUN apt-get update \
+RUN rm -f /etc/apt/sources.list.d/apache-arrow.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends postgresql-17-pgvector \
     && rm -rf /var/lib/apt/lists/*
 
