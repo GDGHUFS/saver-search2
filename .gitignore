@@ -1,6 +1,8 @@
 data/raw/*.db
 data/raw/*.db-shm
 data/raw/*.db-wal
+data/deployment/*.dump
+data/deployment/*.dump.sha256
 
 .env
 .env.*

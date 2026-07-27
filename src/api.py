@@ -1,5 +1,4 @@
 import asyncio
-import math
 import os
 import unicodedata
 from contextlib import asynccontextmanager
@@ -10,7 +9,9 @@ from typing import Any, Literal
 
 import asyncpg
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.embed_chunks import (
     DEFAULT_EXPECTED_DIM,
@@ -20,15 +21,69 @@ from src.embed_chunks import (
     to_pgvector_literal,
 )
 
-
 DEFAULT_EXCERPT_CHARS = 500
 DEFAULT_LIMIT = 10
 DEFAULT_CANDIDATE_MULTIPLIER = 5
 DEFAULT_HYBRID_CANDIDATE_LIMIT = 50
 DEFAULT_RRF_K = 60
+DEFAULT_DENSE_SIMILARITY_THRESHOLD = 0.47
 
 
 SourceType = Literal["blog", "hufspress"]
+
+
+class SearchRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    query: str = Field(
+        min_length=1,
+        max_length=200,
+        description="검색할 문자열",
+        examples=["팀플할 장소가 부족함"],
+    )
+
+    @field_validator("query")
+    @classmethod
+    def normalize_and_validate_query(cls, value: str) -> str:
+        if any(ord(character) < 32 for character in value):
+            raise ValueError("검색어에는 제어 문자를 사용할 수 없습니다.")
+        normalized = " ".join(unicodedata.normalize("NFKC", value).split())
+        if not normalized:
+            raise ValueError("검색어는 비어 있을 수 없습니다.")
+        return normalized
+
+
+class SearchChunkResponse(BaseModel):
+    chunk_id: int
+    chunk_index: int
+    heading: str | None
+    section_path: str | None
+    excerpt: str
+
+
+class SearchResultResponse(BaseModel):
+    rank: int
+    document_id: int
+    source_type: SourceType
+    source_id: int
+    title: str
+    category: str | None
+    author: str | None
+    published_at: str | None
+    topics: list[str]
+    chunk: SearchChunkResponse
+    score: float
+    matched_by: list[Literal["keyword", "dense"]]
+
+
+class SearchResponse(BaseModel):
+    query: str
+    normalized_query: str
+    search_mode: Literal["hybrid"] = "hybrid"
+    similarity_threshold: float
+    no_result: bool
+    result_count: int
+    results: list[SearchResultResponse]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +147,37 @@ def get_model_settings() -> ModelSettings:
     )
 
 
+def get_dense_similarity_threshold() -> float:
+    raw_value = os.getenv(
+        "DENSE_SIMILARITY_THRESHOLD",
+        str(DEFAULT_DENSE_SIMILARITY_THRESHOLD),
+    )
+    try:
+        threshold = float(raw_value)
+    except ValueError as error:
+        raise ValueError(
+            "DENSE_SIMILARITY_THRESHOLD는 실수여야 합니다."
+        ) from error
+    if not -1.0 <= threshold <= 1.0:
+        raise ValueError(
+            "DENSE_SIMILARITY_THRESHOLD는 -1.0부터 1.0 사이여야 합니다."
+        )
+    return threshold
+
+
+def get_cors_origins() -> list[str]:
+    raw_value = os.getenv(
+        "SAVER_CORS_ORIGINS",
+        "https://saver.hufstech.com,"
+        "http://localhost:3000,http://127.0.0.1:3000",
+    )
+    return [
+        origin.strip()
+        for origin in raw_value.split(",")
+        if origin.strip()
+    ]
+
+
 def normalize_excerpt(value: str) -> str:
     return " ".join(value.split())
 
@@ -136,6 +222,9 @@ def serialize_keyword_result(row: asyncpg.Record) -> dict[str, Any]:
                 "compact": bool(row["compact_matched"]),
                 "compact_exact": bool(row["compact_exact_matched"]),
                 "all_terms": bool(row["all_terms_matched"]),
+                "all_compact_terms": bool(
+                    row["all_compact_terms_matched"]
+                ),
             },
             "pgroonga_score": float(row["pgroonga_score"]),
             "keyword_score": float(row["keyword_score"]),
@@ -154,6 +243,16 @@ def serialize_dense_result(row: asyncpg.Record) -> dict[str, Any]:
         }
     )
     return result
+
+
+def apply_dense_similarity_threshold(
+    results: list[dict[str, Any]],
+    *,
+    threshold: float,
+) -> list[dict[str, Any]]:
+    return [
+        result for result in results if float(result["similarity"]) >= threshold
+    ]
 
 
 def make_candidate_filters(
@@ -336,12 +435,51 @@ def build_keyword_sql(filters: SearchFilters) -> tuple[str, list[Any]]:
         """
 
     term_match_sql: list[str] = []
+    compact_term_match_sql: list[str] = []
+    heading_term_score_sql: list[str] = []
+    section_term_score_sql: list[str] = []
+    body_term_score_sql: list[str] = []
+    compact_term_score_sql: list[str] = []
     for term in filters.terms:
         values.append(term)
-        term_match_sql.append(any_field_match(f"${len(values)}"))
+        placeholder = f"${len(values)}"
+        term_match_sql.append(any_field_match(placeholder))
+        compact_term_match = field_match(
+            "c.search_text_compact",
+            placeholder,
+        )
+        compact_term_match_sql.append(compact_term_match)
+        heading_term_score_sql.append(
+            f"CASE WHEN {field_match('c.heading', placeholder)} "
+            "THEN 4.0 ELSE 0.0 END"
+        )
+        section_term_score_sql.append(
+            f"CASE WHEN {field_match('c.section_path', placeholder)} "
+            "THEN 3.0 ELSE 0.0 END"
+        )
+        body_term_score_sql.append(
+            f"CASE WHEN {field_match('c.body', placeholder)} "
+            "THEN 1.0 ELSE 0.0 END"
+        )
+        compact_term_score_sql.append(
+            f"CASE WHEN {compact_term_match} THEN 2.0 ELSE 0.0 END"
+        )
     all_terms_sql = (
         "(" + " AND ".join(term_match_sql) + ")" if term_match_sql else "FALSE"
     )
+    all_compact_terms_sql = (
+        "(" + " AND ".join(compact_term_match_sql) + ")"
+        if compact_term_match_sql
+        else "FALSE"
+    )
+    per_term_score_sql = " + ".join(
+        heading_term_score_sql
+        + section_term_score_sql
+        + body_term_score_sql
+        + compact_term_score_sql
+    )
+    if not per_term_score_sql:
+        per_term_score_sql = "0.0"
     normal_match_sql = any_field_match(query_placeholder)
     compact_match_sql = field_match("c.search_text_compact", compact_placeholder)
 
@@ -351,6 +489,7 @@ def build_keyword_sql(filters: SearchFilters) -> tuple[str, list[Any]]:
             {normal_match_sql}
             OR {compact_match_sql}
             OR {all_terms_sql}
+            OR {all_compact_terms_sql}
         )
         """
     ]
@@ -404,6 +543,8 @@ def build_keyword_sql(filters: SearchFilters) -> tuple[str, list[Any]]:
             + CASE WHEN {body_match_sql} THEN 2.0 ELSE 0.0 END
             + CASE WHEN {content_match_sql} THEN 1.0 ELSE 0.0 END
             + CASE WHEN {all_terms_sql} THEN 1.0 ELSE 0.0 END
+            + CASE WHEN {all_compact_terms_sql} THEN 2.0 ELSE 0.0 END
+            + ({per_term_score_sql})
             + COALESCE(pgroonga_score(c.tableoid, c.ctid), 0.0)
         )
     """
@@ -435,6 +576,7 @@ def build_keyword_sql(filters: SearchFilters) -> tuple[str, list[Any]]:
             {compact_match_sql} AS compact_matched,
             {compact_exact_sql} AS compact_exact_matched,
             {all_terms_sql} AS all_terms_matched,
+            {all_compact_terms_sql} AS all_compact_terms_matched,
             COALESCE(pgroonga_score(c.tableoid, c.ctid), 0.0) AS pgroonga_score,
             {weighted_score_sql} AS keyword_score
         FROM document_chunks AS c
@@ -628,13 +770,14 @@ async def fetch_status(pool: asyncpg.Pool) -> dict[str, int]:
         )
     if row is None:
         raise RuntimeError("DB 상태를 읽지 못했습니다.")
-    return {key: int(row[key]) for key in row.keys()}
+    return {key: int(value) for key, value in dict(row).items()}
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     database_settings = get_database_settings()
     model_settings = get_model_settings()
+    dense_similarity_threshold = get_dense_similarity_threshold()
 
     pool = await asyncpg.create_pool(
         host=database_settings.host,
@@ -657,6 +800,7 @@ async def lifespan(application: FastAPI):
     application.state.pool = pool
     application.state.model = model
     application.state.model_settings = model_settings
+    application.state.dense_similarity_threshold = dense_similarity_threshold
     application.state.model_lock = asyncio.Lock()
     try:
         yield
@@ -665,10 +809,17 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(
-    title="Saver Search API",
-    version="0.1.0",
-    description="PGroonga keyword search와 pgvector dense search를 테스트하는 로컬 API입니다.",
+    title="Saver Search Engine API",
+    version="0.2.0",
+    description="Saver 웹에서 사용하는 PGroonga·pgvector 하이브리드 검색 API입니다.",
     lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -720,6 +871,9 @@ async def search_status(request: Request) -> dict[str, Any]:
             "name": request.app.state.model_settings.name,
             "expected_dim": request.app.state.model_settings.expected_dim,
             "normalize_embeddings": request.app.state.model_settings.normalize_embeddings,
+            "dense_similarity_threshold": (
+                request.app.state.dense_similarity_threshold
+            ),
         },
     }
 
@@ -813,6 +967,14 @@ async def dense_search(
     async with request.app.state.pool.acquire() as connection:
         rows = await connection.fetch(sql, *values)
     search_ms = (perf_counter() - search_started_at) * 1000
+    dense_results_before_threshold = [
+        serialize_dense_result(row) for row in rows
+    ]
+    threshold = request.app.state.dense_similarity_threshold
+    dense_results = apply_dense_similarity_threshold(
+        dense_results_before_threshold,
+        threshold=threshold,
+    )
     return {
         "query": filters.raw_query,
         "normalized_query": filters.query,
@@ -828,13 +990,16 @@ async def dense_search(
         },
         "limit": filters.limit,
         "dedupe_documents": filters.dedupe_documents,
-        "result_count": len(rows),
+        "similarity_threshold": threshold,
+        "candidate_count_before_threshold": len(dense_results_before_threshold),
+        "result_count": len(dense_results),
+        "no_result": len(dense_results) == 0,
         "elapsed_ms": {
             "encode": round(encode_ms, 3),
             "search": round(search_ms, 3),
             "total": round(encode_ms + search_ms, 3),
         },
-        "results": [serialize_dense_result(row) for row in rows],
+        "results": dense_results,
     }
 
 
@@ -900,7 +1065,14 @@ async def hybrid_search(
         dense_ms = (perf_counter() - dense_started_at) * 1000
 
     keyword_results = [serialize_keyword_result(row) for row in keyword_rows]
-    dense_results = [serialize_dense_result(row) for row in dense_rows]
+    dense_results_before_threshold = [
+        serialize_dense_result(row) for row in dense_rows
+    ]
+    threshold = request.app.state.dense_similarity_threshold
+    dense_results = apply_dense_similarity_threshold(
+        dense_results_before_threshold,
+        threshold=threshold,
+    )
     fusion_started_at = perf_counter()
     hybrid_results = fuse_rrf_results(
         keyword_results,
@@ -928,8 +1100,10 @@ async def hybrid_search(
         },
         "limit": limit,
         "candidate_limit": candidate_limit,
+        "similarity_threshold": threshold,
         "candidate_counts": {
             "keyword": len(keyword_results),
+            "dense_before_threshold": len(dense_results_before_threshold),
             "dense": len(dense_results),
             "union": len(
                 {
@@ -939,6 +1113,7 @@ async def hybrid_search(
             ),
         },
         "result_count": len(hybrid_results),
+        "no_result": len(hybrid_results) == 0,
         "elapsed_ms": {
             "dense_encode": round(encode_ms, 3),
             "keyword_search": round(keyword_ms, 3),
@@ -948,6 +1123,63 @@ async def hybrid_search(
         },
         "results": hybrid_results,
     }
+
+
+@app.post(
+    "/search/work",
+    tags=["search"],
+    response_model=SearchResponse,
+    response_model_by_alias=True,
+    summary="Saver 검색 작업",
+    description=(
+        "Saver 프런트엔드에서 검색어를 받아 RRF hybrid 검색 결과를 반환합니다."
+    ),
+    responses={
+        200: {"description": "검색 성공"},
+        422: {"description": "검색 요청 형식이 올바르지 않음"},
+    },
+)
+async def search_work(
+    request: Request,
+    search_request: SearchRequest,
+) -> SearchResponse:
+    hybrid_response = await hybrid_search(
+        request=request,
+        q=search_request.query,
+        source_type=None,
+        category=None,
+        topic=None,
+        limit=DEFAULT_LIMIT,
+        candidate_limit=DEFAULT_HYBRID_CANDIDATE_LIMIT,
+        rrf_k=DEFAULT_RRF_K,
+        excerpt_chars=DEFAULT_EXCERPT_CHARS,
+        candidate_multiplier=DEFAULT_CANDIDATE_MULTIPLIER,
+    )
+    results = [
+        SearchResultResponse(
+            rank=rank,
+            document_id=result["document_id"],
+            source_type=result["source_type"],
+            source_id=result["source_id"],
+            title=result["title"],
+            category=result["category"],
+            author=result["author"],
+            published_at=result["published_at"],
+            topics=result["topics"],
+            chunk=SearchChunkResponse(**result["chunk"]),
+            score=result["rrf_score"],
+            matched_by=result["matched_by"],
+        )
+        for rank, result in enumerate(hybrid_response["results"], start=1)
+    ]
+    return SearchResponse(
+        query=search_request.query,
+        normalized_query=hybrid_response["normalized_query"],
+        similarity_threshold=hybrid_response["similarity_threshold"],
+        no_result=hybrid_response["no_result"],
+        result_count=len(results),
+        results=results,
+    )
 
 
 @app.get("/search/compare", tags=["search"])
@@ -1000,7 +1232,14 @@ async def compare_search(
         dense_ms = (perf_counter() - dense_started_at) * 1000
 
     keyword_results = [serialize_keyword_result(row) for row in keyword_rows]
-    dense_results = [serialize_dense_result(row) for row in dense_rows]
+    dense_results_before_threshold = [
+        serialize_dense_result(row) for row in dense_rows
+    ]
+    threshold = request.app.state.dense_similarity_threshold
+    dense_results = apply_dense_similarity_threshold(
+        dense_results_before_threshold,
+        threshold=threshold,
+    )
     keyword_docs = {
         (result["source_type"], result["source_id"]) for result in keyword_results
     }
@@ -1018,6 +1257,7 @@ async def compare_search(
         },
         "limit": filters.limit,
         "dedupe_documents": filters.dedupe_documents,
+        "similarity_threshold": threshold,
         "overlap": {
             "document_count": len(overlap),
             "documents": [
@@ -1035,6 +1275,9 @@ async def compare_search(
             "results": keyword_results,
         },
         "dense": {
+            "candidate_count_before_threshold": len(
+                dense_results_before_threshold
+            ),
             "result_count": len(dense_results),
             "results": dense_results,
         },

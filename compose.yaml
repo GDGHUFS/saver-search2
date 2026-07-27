@@ -1,5 +1,6 @@
 services:
   postgres:
+    image: ${POSTGRES_IMAGE:-saver-search-postgres:local}
     build:
       context: .
       dockerfile: docker/postgres/Dockerfile
@@ -25,5 +26,68 @@ services:
     shm_size: 256mb
     restart: unless-stopped
 
+  db-bootstrap:
+    image: ${POSTGRES_IMAGE:-saver-search-postgres:local}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-saver_search}
+      POSTGRES_USER: ${POSTGRES_USER:-saver}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-saver_local_password}
+      PGHOST: postgres
+      PGPORT: 5432
+      SEARCH_DATA_DUMP_PATH: /backup/saver_search_data.dump
+    entrypoint: ["/usr/local/bin/restore-search-data"]
+    volumes:
+      - type: bind
+        source: ${SEARCH_DATA_DUMP:-./data/deployment/saver_search_data.dump}
+        target: /backup/saver_search_data.dump
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: "no"
+
+  app:
+    image: ${APP_IMAGE:-saver-search-api:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${POSTGRES_DB:-saver_search}
+      PGUSER: ${POSTGRES_USER:-saver}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-saver_local_password}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-Qwen/Qwen3-Embedding-0.6B}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+      EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cpu}
+      EMBEDDING_NORMALIZE: ${EMBEDDING_NORMALIZE:-true}
+      DENSE_SIMILARITY_THRESHOLD: ${DENSE_SIMILARITY_THRESHOLD:-0.47}
+      SAVER_CORS_ORIGINS: ${SAVER_CORS_ORIGINS:-https://saver.hufstech.com,http://localhost:3000,http://127.0.0.1:3000}
+      HF_TOKEN: ${HF_TOKEN:-}
+    ports:
+      - "${APP_PORT:-5055}:5055"
+    volumes:
+      - model_cache:/home/saver/.cache/huggingface
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5055/health', timeout=5)",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 5m
+    init: true
+    restart: unless-stopped
+
 volumes:
   postgres_data:
+  model_cache:
